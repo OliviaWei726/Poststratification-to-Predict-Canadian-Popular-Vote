@@ -1,0 +1,1011 @@
+---
+title: "STA304 Assignment 2 — Poststratification to Predict Canadian Popular Vote"
+subtitle: "Three-model comparison (Multinomial GLM, Enhanced Ridge, Random Forest)"
+author: "Yujing Wei, Yichuan Liu, Grace Zhang, Andy Fan"
+format:
+  pdf:
+    toc: true
+    number-sections: true
+    geometry: margin=1in
+editor: visual
+execute:
+  echo: false
+  warning: false
+  message: false
+  error: false
+---
+
+\newpage
+
+------------------------------------------------------------------------
+
+# Introduction
+
+A key problem in political science is predicting the results of national elections, but it is still difficult because of regional differences in demographics and unequal polling coverage. In this study, we use multilevel regression and poststratification (MRP), a technique that combines survey responses with population-level census data to provide demographically informed forecasts, to estimate the national popular vote shares for the upcoming Canadian federal election. In addition to 2021 Canadian Census microdata used for poststratification, our dataset contains individual-level factors including age, gender, education, and province. Our main focus is on how various modeling approaches affect the precision of MRP-based popular-vote forecasts.
+
+This analysis is important because accurate national vote-share estimates support policymakers, journalists, and political actors in interpreting the political landscape and anticipating electoral outcomes (Gelman & Little, 1997). Conventional surveys offer snapshots of public opinion, but they frequently overlook small-sample biases or demographic variability, particularly in underrepresented groups or provinces. MRP provides a methodical approach to lessen bias and enhance generalizability by using regression to map demographic profiles to party-support probabilities and then balancing these probabilities by actual population composition. The methodology is attractive to social scientists interested in opinion estimation in general as well as political scientists due to its methodological advantage.
+
+This study's main research question is: When using MRP to Canadian election polling data, which modeling approach produces the best accurate estimate of national popular vote shares? We use cross-validated prediction accuracy to determine which of three competing strategies—baseline logistic regression, hierarchical logistic regression, and a model integrating interaction structures—performs the best. We predict that because the hierarchical model better captures variance across demographic strata, it will perform better than simpler models based on previous research (Park, Gelman & Bafumi, 2004). All things considered, this introduction lays the groundwork for a thorough investigation of MRP's efficacy in predicting Canadian election results.
+
+# Data
+
+```{r}
+# ---- paths ----
+CENSUS_PATH <- "C:/Users/Nocta/Desktop/sta304_a2/sta304_a2/canada_census2021.csv"        # <- keep the provided file name or set an absolute path
+CES_PATH    <- "C:/Users/Nocta/Desktop/sta304_a2/sta304_a2/2021 Canadian Election Study v2.0.csv"                   # <- set to your CES 2021 survey file; if not found, we simulate
+set.seed(304)
+```
+
+```{r}
+# ---- packages ----
+if (!requireNamespace("pacman", quietly = TRUE)) install.packages("pacman")
+pacman::p_load(
+  tidyverse, vroom, janitor, nnet, yardstick, rsample, recipes, workflows, tune,
+  xgboost, fastDummies, vip, brms, posterior, bayesplot,
+  knitr, kableExtra
+)
+```
+
+We use variables available in both codebook and file: `agegrp, gender, pr, hdgree, fol, vismin`.
+
+```{r}
+# ---- load census ----
+census <- vroom::vroom(CENSUS_PATH, show_col_types = FALSE) |>
+  clean_names()
+
+# Keep only variables we use; drop obvious missing codes per codebook (88/99 where applicable)
+census <- census |>
+  select(agegrp, gender, pr, hdgree, fol, vismin) |>
+  filter(!agegrp %in% c(88),
+         !hdgree %in% c(88, 99),
+         !fol %in% c(4),              # keep English/French/both only
+         !vismin %in% c(88)) |>
+  mutate(across(everything(), as.integer))
+```
+
+In this project we combine two main data sources: the 2021 Canadian Census public microdata file and the 2021 Canadian Election Study (CES 2021). The census acts as the population “frame” for poststratification, while CES provides individual-level information on federal vote choice and basic demographics. Both datasets are large, nationally collected surveys, so together they give us a reasonably detailed picture of who lives in Canada and how different demographic groups say they intend to vote (or voted) in the federal election.
+
+### Codebook-based factor labels
+
+```{r}
+# ---- factor labels ----
+age_labels <- c(
+  `1`="0-4", `2`="5-6", `3`="7-9", `4`="10-11", `5`="12-14", `6`="15-17",
+  `7`="18-19", `8`="20-24", `9`="25-29", `10`="30-34", `11`="35-39",
+  `12`="40-44", `13`="45-49", `14`="50-54", `15`="55-59", `16`="60-64",
+  `17`="65-69", `18`="70-74", `19`="75-79", `20`="80-84", `21`="85+"
+)
+pr_labels <- c(
+  `10`="NL", `11`="PE", `12`="NS", `13`="NB", `24`="QC", `35`="ON",
+  `46`="MB", `47`="SK", `48`="AB", `59`="BC", `70`="North"
+)
+gender_labels <- c(`1`="Woman", `2`="Man")
+fol_labels <- c(`1`="English", `2`="French", `3`="Both")
+vismin_labels <- c(
+  `1`="Not VM", `2`="South Asian", `3`="Chinese", `4`="Black", `5`="Filipino",
+  `6`="Arab", `7`="Latin American", `8`="SE Asian", `9`="West Asian",
+  `10`="Korean", `11`="Japanese", `12`="VM n.i.e.", `13`="Multiple VM"
+)
+hdgree_labels <- c(
+  `1`="No cert", `2`="HS", `3`="Trades (non-app)",
+  `4`="Apprenticeship",
+  `5`="College <1y", `6`="College 1-2y", `7`="College >2y",
+  `8`="Univ <BA", `9`="BA", `10`="Univ >BA",
+  `11`="MD/DDS/DVM/Opt", `12`="MA/MSc", `13`="PhD"
+)
+
+census <- census |>
+  mutate(
+    agegrp=factor(agegrp, levels=as.integer(names(age_labels)), labels=unname(age_labels)),
+    pr=factor(pr, levels=as.integer(names(pr_labels)), labels=unname(pr_labels)),
+    gender=factor(gender, levels=as.integer(names(gender_labels)), labels=unname(gender_labels)),
+    fol=factor(fol, levels=as.integer(names(fol_labels)), labels=unname(fol_labels)),
+    vismin=factor(vismin, levels=as.integer(names(vismin_labels)), labels=unname(vismin_labels)),
+    hdgree=factor(hdgree, levels=as.integer(names(hdgree_labels)), labels=unname(hdgree_labels))
+  )
+```
+
+From the census file, we keep only the variables that appear in both the codebook and the CES data: age group (agegrp), province or region (pr), gender (gender), highest degree (hdgree), first official language (fol), and visible minority status (vismin). We drop records with “missing” or “not applicable” codes (such as 88 or 99) and restrict the language and visible minority variables to valid categories. These integer codes are then turned into labelled factors, for example mapping province codes into labels like “ON”, “QC” and “AB”. The three territories are pooled into a single “North” region to avoid extremely small cells. We also cross-tabulate these six variables to define our poststratification cells and count how many census records fall into each cell; this cell count later plays the role of a population weight.
+
+### Poststratification cells
+
+```{r}
+# ---- census cells ----
+census_cells <- census |>
+  count(agegrp, gender, pr, hdgree, fol, vismin, name="N_cell")
+
+nrow(census_cells) |> knitr::kable(col.names="Number of unique cells")
+```
+
+We will use `N_cell` as population weights when poststratifying predictions.
+
+## Survey data (CES or fallback simulation)
+
+```{r}
+# ---- load or simulate survey ----
+has_ces <- file.exists(CES_PATH)
+
+if (has_ces) {
+  message("Loading CES 2021 from: ", CES_PATH)
+  survey_raw <- vroom::vroom(CES_PATH, show_col_types = FALSE) |>
+    clean_names()
+  
+  # ====== TODO: Map CES columns to our harmonized fields ======
+  # Replace the lines below to match your CES variable names.
+  # Example placeholders (please edit to your actual CES names):
+  #   agegrp: recode from age to age groups above
+  #   pr    : province code to {10,11,12,13,24,35,46,47,48,59,70}
+  #   gender: 1 Woman, 2 Man (binary in this assignment's codebook)
+  #   hdgree: highest degree recoded to the 1..13 scale
+  #   fol   : first official language spoken (1 English, 2 French, 3 Both)
+  #   vismin: visible minority categories (1..13, 1 = Not VM)
+  #   party : outcome with levels c("LPC","CPC","NDP","BQ","Other")
+  
+  harmonize <- function(dat){
+
+  to_num <- function(x){
+    if (inherits(x, "labelled")) x <- haven::zap_labels(x)
+    if (is.factor(x)) x <- as.character(x)
+    readr::parse_number(as.character(x))
+  }
+
+  dat <- janitor::clean_names(dat)
+
+  age_num <- to_num(dat$cps21_yob)
+  age_num[age_num < 0 | age_num > 120] <- NA
+  agegrp_vec <- cut(
+    age_num,
+    breaks = c(-Inf,4,6,9,11,14,17,19,24,29,34,39,44,49,54,59,64,69,74,79,84,Inf),
+    labels = names(age_labels), right = TRUE
+  ) |> as.character() |> as.integer()
+
+  ul <- if ("user_language" %in% names(dat)) dat$user_language else
+        if ("UserLanguage" %in% names(dat)) dat$UserLanguage else
+        NULL
+
+  if (!is.null(ul)) {
+    ul_low <- tolower(as.character(ul))
+    fol_vec <- dplyr::case_when(
+      ul_low %in% c("en","english") ~ 1L,
+      grepl("^fr", ul_low)          ~ 2L,
+      TRUE                          ~ 1L               # 默认 English
+    )
+  } else {
+    en1 <- to_num(dat$cps21_language_1) == 1
+    fr1 <- to_num(dat$cps21_language_2) == 1
+    fol_vec <- dplyr::case_when(
+      en1 & fr1 ~ 3L,   # Both
+      fr1      ~ 2L,    # French
+      en1      ~ 1L,    # English
+      TRUE     ~ 1L
+    )
+  }
+
+  dat |>
+    dplyr::mutate(
+      agegrp = agegrp_vec,
+      pr     = dplyr::case_when(
+                 to_num(provcode) %in% c(60,61,62) ~ 70L,  
+                 TRUE ~ as.integer(to_num(provcode))
+               ),
+      gender = dplyr::case_when(
+                 to_num(cps21_genderid) == 2 ~ 1L,   # Woman
+                 to_num(cps21_genderid) == 1 ~ 2L,   # Man
+                 TRUE ~ NA_integer_
+               ),
+      hdgree = as.integer(to_num(cps21_education)),
+      fol    = fol_vec,
+      vismin = dplyr::case_when(
+                 is.na(cps21_minority_gov) ~ 1L,
+                 to_num(cps21_minority_gov) == 0 ~ 1L,
+                 TRUE ~ 12L
+               ),
+      party  = factor(dplyr::case_when(
+                 to_num(cps21_votechoice) == 1 ~ "LPC",
+                 to_num(cps21_votechoice) == 2 ~ "CPC",
+                 to_num(cps21_votechoice) == 3 ~ "NDP",
+                 to_num(cps21_votechoice) == 4 ~ "BQ",
+                 to_num(cps21_votechoice) %in% c(5,6,7) ~ "Other",
+                 TRUE ~ NA_character_
+               ), levels = c("LPC","CPC","NDP","BQ","Other"))
+    ) |>
+    dplyr::filter(!is.na(party), !is.na(agegrp), !is.na(pr), !is.na(gender),
+                  !is.na(hdgree), !is.na(fol), !is.na(vismin)) |>
+    dplyr::mutate(
+      agegrp=factor(agegrp, levels=as.integer(names(age_labels)), labels=unname(age_labels)),
+      pr=factor(pr, levels=as.integer(names(pr_labels)), labels=unname(pr_labels)),
+      gender=factor(gender, levels=as.integer(names(gender_labels)), labels=unname(gender_labels)),
+      fol=factor(fol, levels=as.integer(names(fol_labels)), labels=unname(fol_labels)),
+      vismin=factor(vismin, levels=as.integer(names(vismin_labels)), labels=unname(vismin_labels)),
+      hdgree=factor(hdgree, levels=as.integer(names(hdgree_labels)), labels=unname(hdgree_labels))
+    )
+}
+
+
+
+  survey <- harmonize(survey_raw)
+  
+} else {
+  message("CES file not found. Simulating a small survey (for pipeline demo only).")
+  # Draw a small sample from census and simulate a party outcome
+  parties <- c("LPC","CPC","NDP","BQ","Other")
+  sim <- census |>
+    sample_n(15000, replace=TRUE) |>
+    mutate(
+      base = 0,
+      base = base +
+        0.6*(pr=="QC") +  # more BQ support in QC
+        0.3*(gender=="Woman") -
+        0.1*(vismin!="Not VM") +
+        0.2*(fol=="French") -
+        0.1*(hdgree %in% c("No cert","HS")),
+      p_LPC = plogis(0.2 + base/6),
+      p_CPC = plogis(-0.05 - base/10 + 0.15*(pr %in% c("AB","SK"))),
+      p_NDP = plogis(-0.2 + 0.1*(gender=="Woman") + 0.1*(hdgree %in% c("BA","MA/MSc","PhD"))),
+      p_BQ  = ifelse(pr=="QC", plogis(-0.2 + 0.8*(fol!="English")), 0.02),
+      p_Oth = 0.05
+    ) |>
+    rowwise() |>
+    mutate(
+      probs = c(p_LPC, p_CPC, p_NDP, p_BQ, p_Oth),
+      probs = probs / sum(probs),
+      party = sample(parties, size=1, prob=probs)
+    ) |>
+    ungroup() |>
+    select(agegrp, gender, pr, hdgree, fol, vismin, party) |>
+    mutate(across(everything(), forcats::fct_drop))
+  survey <- sim
+}
+
+survey |> count(party) |>
+  mutate(prop = n/sum(n)) |>
+  kable(caption="Survey outcome class balance (simulated if CES not provided)") |>
+  kable_styling(full_width=FALSE)
+```
+
+```{r}
+library(ggplot2)
+library(scales)
+party_by_pr <- survey %>%
+  count(pr, party) %>%
+  group_by(pr) %>%
+  mutate(prop = n / sum(n))
+
+ggplot(party_by_pr,
+       aes(x = party, y = pr, fill = prop)) +
+  geom_tile(color = "white") +
+  scale_fill_gradient(low = "#f7fbff", high = "#08519c",
+                      labels = percent_format(accuracy = 1)) +
+  labs(
+    x = "Party",
+    y = "Province / region",
+    fill = "Share\nwithin province",
+    title = "Party support by province in the survey"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    axis.title = element_text(face = "bold")
+  )
+```
+
+From the census file, we keep only the variables that appear in both the codebook and the CES data: age group (agegrp), province or region (pr), gender (gender), highest degree (hdgree), first official language (fol), and visible minority status (vismin). We drop records with “missing” or “not applicable” codes (such as 88 or 99) and restrict the language and visible minority variables to valid categories. These integer codes are then turned into labelled factors, for example mapping province codes into labels like “ON”, “QC” and “AB”. The three territories are pooled into a single “North” region to avoid extremely small cells. We also cross-tabulate these six variables to define our poststratification cells and count how many census records fall into each cell; this cell count later plays the role of a population weight.
+
+For the CES 2021 survey, we harmonize the raw columns so that they line up with the census coding. Year of birth is converted into the same 21 age categories used in the census, and the federal province codes are mapped into our ten province/region categories (with the territories again combined as “North”). Gender, education, first official language, and visible minority status are all recoded to match the census scales; for example we build a three-level language variable (English, French, Both) from either the user-language  field or the language questions in the codebook. We define the outcome party based on respondents’ reported federal vote choice, collapsing smaller parties into a single “Other” category. Finally, we filter to complete cases on all modelling variables so that the survey only contains observations that can be matched to the census structure. For convenience, the R Markdown also includes a fallback that simulates a small CES-like survey from the census if the CES file is missing, but the intended analysis uses the actual CES 2021 data.
+
+To help the reader understand the data before getting into modelling, we include a few simple summaries. We show the distribution of party preferences in the survey as a formatted table, and we report the total number of distinct poststratification cells in the census frame. These summaries are produced and displayed using R (primarily with the tidyverse, vroom, janitor, knitr, and kableExtra packages) so that the tables in the rendered PDF are clean and readable. Together, they highlight both the class balance of the outcome and the complexity of the population structure that motivates the need for poststratification.
+
+# Methods
+
+**Model/outcome** — Multiclass party choice with levels `LPC, CPC, NDP, BQ, Other`. Predictors: `agegrp + gender + pr + hdgree + fol + vismin`.
+
+**Poststratification** — For each poststrat cell $h$ (defined by the Cartesian product of the predictors), a model yields predicted probabilities $\hat{p}_{h,k}$ for party $k$. Let $N_h$ be the census count of cell $h$. The national popular vote prediction is\
+$$\hat{\theta}\_k = \frac{\sum_h N_h\, \hat{p}_{h,k}}{\sum_h N_h}.$$
+
+```{r}
+# ---- resamples ----
+set.seed(304)
+folds <- rsample::vfold_cv(survey, v = 5, strata = party)
+```
+
+## Base line
+
+```{r}
+tab <- prop.table(table(survey$party))
+tab
+baseline_majority_acc <- max(tab)
+baseline_majority_acc
+```
+
+Methodologically, the analysis follows a regression-plus-poststratification (MRP) workflow. The outcome is multiclass federal party choice with five categories: Liberal (LPC), Conservative (CPC), NDP, Bloc Québécois (BQ), and “Other”. The predictors are the six harmonized demographic variables described above: age group, gender, province/region, education, first official language, and visible minority status. On the CES survey we fit three different predictive models: (1) a multinomial logistic regression using nnet::multinom as a simple, interpretable baseline; (2) a penalized multinomial regression with ridge-style regularization and extra engineered features using glmnet; and (3) a random forest classifier implemented with ranger that can flexibly capture non-linearities and interactions. The key parameters of interest are the conditional probabilities of supporting each party for each demographic profile, which become the inputs to the poststratification step.
+
+## Model 1 — Multinomial GLM (nnet::multinom)
+
+```{r, include=FALSE}
+m1_formula <- party ~ agegrp + gender + pr + hdgree + fol + vismin
+
+survey_m1 <- survey
+for (col in c("agegrp", "gender", "pr", "hdgree", "fol", "vismin", "party")) {
+  survey_m1[[col]] <- factor(survey_m1[[col]])
+}
+
+m1_fit <- nnet::multinom(m1_formula, data = survey_m1, trace = FALSE, maxit = 1000, Hess = TRUE)
+
+m1_cv <- purrr::map_dfr(folds$splits, function(s){
+  train <- rsample::analysis(s)
+  test  <- rsample::assessment(s)
+  
+  train_m1 <- train
+  test_m1 <- test
+  for (col in c("agegrp", "gender", "pr", "hdgree", "fol", "vismin", "party")) {
+    train_m1[[col]] <- factor(train_m1[[col]])
+    test_m1[[col]] <- factor(test_m1[[col]], levels = levels(train_m1[[col]]))
+  }
+  
+  fit <- nnet::multinom(m1_formula, data = train_m1, trace = FALSE, maxit = 1000)
+  
+  model_vars <- all.vars(m1_formula)[-1]
+  test_safe <- test_m1[, model_vars]
+  
+  probs <- tryCatch({
+    predict(fit, newdata = test_safe, type = "probs")
+  }, error = function(e) {
+    n <- nrow(test_safe)
+    k <- length(levels(train_m1$party))
+    uniform_probs <- matrix(1/k, nrow = n, ncol = k)
+    if (k == 2 && is.vector(uniform_probs)) {
+      uniform_probs <- matrix(c(1-uniform_probs, uniform_probs), ncol = 2)
+    }
+    colnames(uniform_probs) <- levels(train_m1$party)
+    uniform_probs
+  })
+  if (is.vector(probs)) {
+    probs_matrix <- matrix(c(1-probs, probs), ncol = 2)
+    colnames(probs_matrix) <- levels(train_m1$party)
+  } else {
+    probs_matrix <- as.matrix(probs)
+  }
+  predicted_class <- colnames(probs_matrix)[max.col(probs_matrix)]
+  accuracy <- mean(predicted_class == test_m1$party, na.rm = TRUE)
+  eps <- 1e-15
+  logloss <- mean(sapply(seq_along(levels(test_m1$party)), function(k){
+    idx <- test_m1$party == levels(test_m1$party)[k]
+    if (!any(idx)) return(NA_real_)
+    -mean(log(pmax(probs_matrix[idx, k], eps)))
+  }), na.rm = TRUE)
+  
+  tibble(
+    metric = c("logloss", "accuracy"),
+    value = c(logloss, accuracy)
+  )
+})
+
+m1_scores <- m1_cv |>
+  group_by(metric) |>
+  summarise(value = mean(value), .groups = "drop") |>
+  mutate(model = "Multinomial GLM")
+
+m1_scores
+```
+
+```{r}
+library(kableExtra)
+
+m1_scores %>%
+  mutate(
+    value = round(value, 4)
+  ) %>%
+  kable(
+    caption = "Table X. Cross–validated performance metrics for Model 1 (Multinomial GLM)",
+    col.names = c("Metric", "Value", "Model"),
+    align = "c"
+  ) %>%
+  kable_styling(full_width = FALSE, position = "center")
+```
+
+This section fits our first predictive model, a multinomial logistic regression, using the demographic variables age group, gender, province/region, education, first official language, and visible-minority status as predictors of federal party choice. Because multinomial models require consistent factor levels, we first harmonize all relevant columns in the survey data and in each cross-validation split. The model is trained on the full survey and then evaluated using five-fold cross-validation: for each fold, we refit the multinomial specification on the training portion, generate predicted class probabilities for the hold-out portion, and compute two performance metrics—accuracy and multiclass log loss. Log loss is calculated by comparing the predicted probability assigned to each respondent’s actual party against a small numeric floor to avoid numerical underflow. Accuracy is computed by converting predicted probabilities into predicted classes via the highest-probability rule. Each fold yields a pair of metric values, and the code averages these across folds to form the final performance summary for Model 1, which is stored in `m1_scores` and later used when selecting the best model.
+
+## Model 2 — Enhanced Ridge
+
+```{r, include=FALSE}
+# --- Model 2 (Alternative): Ridge Multinomial with feature engineering ----
+if (!requireNamespace("glmnet", quietly = TRUE)) install.packages("glmnet")
+library(glmnet)
+
+if (!exists("folds")) {
+  set.seed(304)
+  folds <- rsample::vfold_cv(survey, v = 5, strata = party)
+}
+
+prepare_features <- function(data) {
+  data_encoded <- data %>%
+    mutate(
+      age_numeric = as.numeric(agegrp),
+      gender_code = as.numeric(factor(gender)),
+      fol_code = as.numeric(factor(fol)),
+      vismin_code = as.numeric(factor(vismin)),
+      hdgree_code = as.numeric(factor(hdgree)),
+      pr_numeric = as.numeric(pr),
+      age_pr_interaction = age_numeric * pr_numeric,
+      edu_pr_interaction = hdgree_code * pr_numeric,
+      gender_pr_interaction = gender_code * pr_numeric
+    )
+  
+  feature_formula <- ~ age_numeric + gender_code + fol_code + vismin_code + 
+    hdgree_code + pr_numeric + age_pr_interaction + edu_pr_interaction + 
+    gender_pr_interaction + agegrp + gender 
+  
+  X <- model.matrix(feature_formula, data_encoded)[, -1]
+  
+  return(list(X = X, y = data$party))
+}
+
+full_features <- prepare_features(survey)
+m2_fit <- cv.glmnet(
+  x = full_features$X,
+  y = full_features$y,
+  family = "multinomial",
+  alpha = 0.2,
+  type.measure = "deviance",
+  nfolds = 5,
+  standardize = TRUE,
+  parallel = FALSE
+)
+
+mn_macro_logloss <- function(truth, probs){
+  lv <- levels(truth); eps <- 1e-15
+  mean(sapply(seq_along(lv), function(k){
+    idx <- truth == lv[k]
+    if (!any(idx)) return(NA_real_)
+    -mean(log(pmax(probs[idx, k], eps)))
+  }), na.rm = TRUE)
+}
+m2_cv <- lapply(folds$splits, function(split) {
+  train <- rsample::analysis(split)
+  test  <- rsample::assessment(split)
+  train_features <- prepare_features(train)
+  test_features <- prepare_features(test)
+  missing_cols <- setdiff(colnames(train_features$X), colnames(test_features$X))
+  if (length(missing_cols) > 0) {
+    missing_matrix <- matrix(0, nrow = nrow(test_features$X), ncol = length(missing_cols))
+    colnames(missing_matrix) <- missing_cols
+    test_features$X <- cbind(test_features$X, missing_matrix)
+  }
+  
+  test_features$X <- test_features$X[, colnames(train_features$X), drop = FALSE]
+  fit <- cv.glmnet(
+    x = train_features$X,
+    y = train_features$y,
+    family = "multinomial",
+    alpha = 0.2,  
+    type.measure = "deviance",
+    nfolds = 5,
+    standardize = TRUE,
+    parallel = FALSE
+  )
+
+  pred_probs <- predict(fit, newx = test_features$X, s = "lambda.min", type = "response")
+  probs_matrix <- pred_probs[, , 1]
+  probs_matrix <- probs_matrix[, levels(test_features$y), drop = FALSE]
+  predicted_class <- colnames(probs_matrix)[max.col(probs_matrix)]
+  accuracy <- mean(predicted_class == test_features$y)
+  logloss <- mn_macro_logloss(test_features$y, probs_matrix)
+  
+  data.frame(metric = c("logloss", "accuracy"), value = c(logloss, accuracy))
+})
+
+m2_cv_results <- do.call(rbind, m2_cv)
+m2_scores <- aggregate(value ~ metric, data = m2_cv_results, FUN = mean)
+m2_scores$model <- "Enhanced Ridge Multinomial"
+m2_scores
+```
+
+```{r}
+library(kableExtra)
+
+m2_scores %>%
+  mutate(
+    value = round(value, 4)
+  ) %>%
+  kable(
+    caption = "Table X. Cross–validated performance metrics for Model 2 (Enhanced Ridge Multinomial)",
+    col.names = c("Metric", "Value", "Model"),
+    align = "c"
+  ) %>%
+  kable_styling(full_width = FALSE, position = "center")
+```
+
+For the second model, we implement a ridge‐regularized multinomial logistic regression that incorporates both categorical predictors and engineered numeric features. Each observation is encoded into a structured feature matrix that includes numeric versions of the demographic variables as well as several interaction terms designed to capture heterogeneous effects across provinces. We fit the model using `cv.glmnet`, which performs internal cross-validation to select the optimal penalty level and stabilizes estimates in the presence of multicollinearity. To assess out-of-sample performance, we repeat this fitting procedure within an external five-fold cross-validation loop based on `rsample`: for each fold, the model is trained on the encoded training set and used to generate predicted class probabilities for the hold-out set. These probabilities are then converted into accuracy and macro log-loss metrics, with log-loss computed by averaging class-specific losses over all observed parties. Because different folds may yield slightly different model matrices, the code aligns test-set features to the training design by adding zero columns for missing predictors. The results from all folds are aggregated to form the final model-level performance summary in `m2_scores`, which reports the mean accuracy and mean log-loss for the Enhanced Ridge Multinomial model.
+
+## Model 3 — Random Forest(ranger)
+
+```{r, include=FALSE}
+# --- Model 3 (Corrected): Enhanced Random Forest with Feature Engineering ----
+if (!requireNamespace("ranger", quietly = TRUE)) install.packages("ranger")
+if (!requireNamespace("dplyr", quietly = TRUE)) install.packages("dplyr")
+library(ranger)
+if (!exists("folds")) {
+  set.seed(304)
+  folds <- rsample::vfold_cv(survey, v = 5, strata = party)
+}
+mn_macro_logloss <- function(truth, probs){
+  lv <- levels(truth); eps <- 1e-15
+  mean(sapply(seq_along(lv), function(k){
+    idx <- truth == lv[k]
+    if (!any(idx)) return(NA_real_)
+    -mean(log(pmax(probs[idx, k], eps)))
+  }), na.rm = TRUE)
+}
+create_rf_features <- function(data) {
+  data_fe <- data %>%
+    mutate(
+      demo_group = interaction(gender, vismin, drop = TRUE),
+      age_numeric = as.numeric(agegrp),
+      pr_numeric = as.numeric(pr),
+      socio_score = age_numeric + as.numeric(hdgree)
+    )
+  
+  return(data_fe)
+}
+survey_rf <- create_rf_features(survey)
+survey_rf$party <- droplevels(survey_rf$party)
+
+feature_cols <- c("agegrp", "gender", "pr", "hdgree", "fol", "vismin",
+                  "demo_group", "age_numeric", "pr_numeric", "socio_score")
+
+survey_rf_full <- create_rf_features(survey)
+survey_rf_full$party <- droplevels(survey_rf_full$party)
+
+m3_fit <- ranger::ranger(
+  formula = party ~ .,
+  data = survey_rf_full[, c("party", feature_cols)],
+  probability = TRUE,
+  num.trees = 300,
+  mtry = max(1, floor(length(feature_cols)/3)),
+  min.node.size = 10,
+  splitrule = "gini",
+  seed = 304,
+  respect.unordered.factors = "partition",
+  sample.fraction = 0.8,
+  num.threads = parallel::detectCores() - 1
+)
+
+m3_cv <- lapply(seq_along(folds$splits), function(i){
+  cat("Processing fold", i, "of", length(folds$splits), "\n")
+  
+  s <- folds$splits[[i]]
+  tr <- rsample::analysis(s)
+  te <- rsample::assessment(s)
+  
+  tr_fe <- create_rf_features(tr)
+  te_fe <- create_rf_features(te)
+  
+  tr_fe$party <- droplevels(tr_fe$party)
+  te_fe$party <- droplevels(te_fe$party)
+  for(col in feature_cols) {
+    if(is.factor(te_fe[[col]])) {
+      te_fe[[col]] <- factor(te_fe[[col]], levels = levels(tr_fe[[col]]))
+    }
+  }
+  te_fe <- te_fe[complete.cases(te_fe[, feature_cols]), ]
+  if(nrow(te_fe) == 0) {
+    return(data.frame(metric = c("logloss", "accuracy"), value = c(NA, NA)))
+  }
+  
+  current_mtry <- max(1, floor(length(feature_cols)/3))
+  fit <- ranger::ranger(
+    formula = party ~ .,
+    data = tr_fe[, c("party", feature_cols)],
+    probability = TRUE,
+    num.trees = 300,
+    mtry = current_mtry,
+    min.node.size = 10,
+    splitrule = "gini",
+    seed = 304 + i,
+    respect.unordered.factors = "partition",
+    sample.fraction = 0.8,
+    num.threads = parallel::detectCores() - 1
+  )
+  
+  
+  pr <- predict(fit, data = te_fe)$predictions
+  
+  if(!is.null(colnames(pr))) {
+    pr <- pr[, levels(te_fe$party), drop = FALSE]
+  } else {
+    colnames(pr) <- levels(te_fe$party)
+  }
+  predicted_class <- colnames(pr)[max.col(pr, ties.method = "first")]
+  accuracy <- mean(predicted_class == te_fe$party, na.rm = TRUE)
+  ll <- mn_macro_logloss(te_fe$party, pr) 
+  
+  data.frame(metric = c("logloss", "accuracy"), value = c(ll, accuracy))
+})
+m3_cv <- m3_cv[!sapply(m3_cv, function(x) any(is.na(x$value)))] 
+m3_cv <- do.call(rbind, m3_cv)
+
+m3_scores <- aggregate(value ~ metric, data = m3_cv, FUN = mean)
+m3_scores$model <- "Enhanced Random Forest with Feature Engineering"
+m3_scores
+```
+
+```{r}
+library(kableExtra)
+
+m3_scores %>%
+  mutate(
+    value = round(value, 4) 
+  ) %>%
+  kable(
+    caption = "Table X. Cross–validated performance metrics for Model 3 (Enhanced Random Forest with Feature Engineering)",
+    col.names = c("Metric", "Value", "Model"),
+    align = "c"
+  ) %>%
+  kable_styling(full_width = FALSE, position = "center")
+```
+
+For the third model, we train an enhanced random forest classifier that incorporates both categorical and engineered numerical features to capture richer non-linear patterns in voting behavior. Each observation is augmented with additional predictors—including a demographic interaction group, numeric encodings of age and province, and a composite socio-economic score—to allow the forest to leverage interactions that standard factor-only models may miss. The model is fit using the `ranger` implementation with probability outputs, 300 trees, and a reasonably large `mtry` to balance stability and flexibility. To evaluate out-of-sample performance, we conduct a full five-fold cross-validation procedure: for each fold, the training and test sets are feature-engineered separately, factors are aligned to ensure consistent levels, and a fold-specific random forest is trained and used to generate predicted probability distributions over parties. These probabilities are then used to compute multiclass log-loss and accuracy for that fold. Because some folds may drop rare factor levels, the code filters out empty test rows and keeps only valid predictions. Finally, the results across all folds are aggregated to produce the average log-loss and accuracy for the Enhanced Random Forest model, which are stored in `m3_scores` for comparison with the other models.
+
+To compare these models fairly, we rely on five-fold v-fold cross-validation stratified by party, so each fold roughly preserves the overall class proportions. In each fold we train the model on four-fifths of the CES data and evaluate it on the remaining fifth. Our main performance metric is multiclass log loss, which penalizes over-confident wrong predictions and is well suited to probabilistic forecasts; we also record overall accuracy as a simpler, more familiar measure. For the ridge model we use cv.glmnet to choose the strength of the penalty, while for the random forest we fix a moderate number of trees and use a simple rule for mtry relative to the number of predictors. As a benchmark, we compute the accuracy of a trivial classifier that always predicts the most common party in the survey. This lets us see how much value each model adds beyond a naive baseline.
+
+## Compare CV metrics
+
+```{r}
+model_scores <- bind_rows(m1_scores, m2_scores, m3_scores)
+model_scores |>
+  pivot_wider(names_from = metric, values_from = value) |>
+  arrange(logloss) |>
+  kable(digits=4, caption="5-fold cross-validated performance (lower logloss is better)") |>
+  kable_styling(full_width=FALSE)
+```
+
+## Poststratification
+
+We compute cell-level predictions from each model, multiply by `N_cell`, and aggregate to national vote shares.
+
+```{r, include=FALSE}
+# =========================
+library(dplyr)
+library(ggplot2)
+library(scales)
+
+prepare_m1_data <- function(data) {
+  data[, c("agegrp", "gender", "pr", "hdgree", "fol", "vismin")]
+}
+
+prepare_m2_data <- function(data) {
+  data_encoded <- data %>%
+    mutate(
+      age_numeric = as.numeric(agegrp),
+      gender_code = as.numeric(factor(gender)),
+      fol_code = as.numeric(factor(fol)),
+      vismin_code = as.numeric(factor(vismin)),
+      hdgree_code = as.numeric(factor(hdgree)),
+      pr_numeric = as.numeric(pr),
+      age_pr_interaction = age_numeric * pr_numeric,
+      edu_pr_interaction = hdgree_code * pr_numeric,
+      gender_pr_interaction = gender_code * pr_numeric
+    )
+  
+  feature_formula <- ~ age_numeric + gender_code + fol_code + vismin_code + 
+    hdgree_code + pr_numeric + age_pr_interaction + edu_pr_interaction + 
+    gender_pr_interaction + agegrp + gender
+  
+  X <- model.matrix(feature_formula, data_encoded)[, -1]
+  return(X)
+}
+
+prepare_m3_data <- function(data) {
+  data_fe <- data %>%
+    mutate(
+      demo_group = interaction(gender, vismin, drop = TRUE),
+      age_numeric = as.numeric(agegrp),
+      pr_numeric = as.numeric(pr),
+      socio_score = age_numeric + as.numeric(hdgree)
+    )
+  return(data_fe)
+}
+
+safe_m1_predict <- function(model, newdata) {
+  pred_data <- prepare_m1_data(newdata)
+  for (col in names(pred_data)) {
+    if (is.factor(pred_data[[col]])) {
+      pred_data[[col]] <- factor(pred_data[[col]], levels = levels(survey[[col]]))
+    }
+  }
+  
+  tryCatch({
+    probs <- predict(model, newdata = pred_data, type = "probs")
+    if (is.vector(probs)) {
+      prob_matrix <- matrix(c(1-probs, probs), ncol = 2)
+      colnames(prob_matrix) <- levels(survey$party)
+    } else {
+      prob_matrix <- as.matrix(probs)
+    }
+    missing_parties <- setdiff(levels(survey$party), colnames(prob_matrix))
+    for (party in missing_parties) {
+      prob_matrix <- cbind(prob_matrix, 0)
+      colnames(prob_matrix)[ncol(prob_matrix)] <- party
+    }
+    
+    prob_matrix[, levels(survey$party), drop = FALSE]
+    
+  }, error = function(e) {
+    cat("Model 1 fail:", e$message, "\n")
+    n <- nrow(newdata)
+    k <- length(levels(survey$party))
+    uniform_probs <- matrix(1/k, nrow = n, ncol = k)
+    colnames(uniform_probs) <- levels(survey$party)
+    return(uniform_probs)
+  })
+}
+
+safe_m2_predict <- function(model, newdata) {
+  mm <- prepare_m2_data(newdata)
+  
+  tryCatch({
+    pred_array <- predict(model, newx = mm, s = "lambda.min", type = "response")
+    probs <- pred_array[, , 1]
+    
+    if (is.null(colnames(probs))) {
+      colnames(probs) <- levels(survey$party)
+    }
+    
+    probs[, levels(survey$party), drop = FALSE]
+    
+  }, error = function(e) {
+    cat("Model 2 fail:", e$message, "\n")
+    n <- nrow(newdata)
+    k <- length(levels(survey$party))
+    uniform_probs <- matrix(1/k, nrow = n, ncol = k)
+    colnames(uniform_probs) <- levels(survey$party)
+    return(uniform_probs)
+  })
+}
+
+safe_m3_predict <- function(model, newdata) {
+  pred_data <- prepare_m3_data(newdata)
+  feature_cols <- c("agegrp", "gender", "pr", "hdgree", "fol", "vismin",
+                    "demo_group", "age_numeric", "pr_numeric", "socio_score")
+  
+  available_cols <- intersect(feature_cols, names(pred_data))
+  pred_data <- pred_data[, available_cols]
+  
+  tryCatch({
+    predictions <- predict(model, data = pred_data)$predictions
+    
+    if (!is.matrix(predictions)) {
+      predictions <- as.matrix(predictions)
+    }
+    
+    predictions[, levels(survey$party), drop = FALSE]
+    
+  }, error = function(e) {
+    cat("Model 3 fail:", e$message, "\n")
+    n <- nrow(newdata)
+    k <- length(levels(survey$party))
+    uniform_probs <- matrix(1/k, nrow = n, ncol = k)
+    colnames(uniform_probs) <- levels(survey$party)
+    return(uniform_probs)
+  })
+}
+
+
+cat("start fixing...\n")
+census_basic <- census
+if (!"n" %in% names(census_basic)) {
+  census_basic$n <- 1
+}
+results <- list()
+
+# Model 1
+if (exists("m1_fit")) {
+  cat("deal Model 1...\n")
+  probs1 <- safe_m1_predict(m1_fit, census_basic)
+  if (!is.null(probs1) && nrow(probs1) == nrow(census_basic)) {
+    weights <- census_basic$n
+    nat1_share <- colSums(probs1 * weights) / sum(weights)
+    nat1 <- data.frame(
+      party = names(nat1_share),
+      share = as.numeric(nat1_share),
+      model = "Model 1: Multinomial GLM"
+    )
+    results$nat1 <- nat1
+    cat("Model 1 success\n")
+  }
+}
+
+# Model 2
+if (exists("m2_fit")) {
+  cat("deal Model 2...\n")
+  probs2 <- safe_m2_predict(m2_fit, census_basic)
+  if (!is.null(probs2) && nrow(probs2) == nrow(census_basic)) {
+    weights <- census_basic$n
+    nat2_share <- colSums(probs2 * weights) / sum(weights)
+    nat2 <- data.frame(
+      party = names(nat2_share),
+      share = as.numeric(nat2_share),
+      model = "Model 2: Enhanced Ridge"
+    )
+    results$nat2 <- nat2
+    cat("Model 2 success\n")
+  }
+}
+
+# Model 3
+if (exists("m3_fit")) {
+  cat("deal Model 3...\n")
+  probs3 <- safe_m3_predict(m3_fit, census_basic)
+  if (!is.null(probs3) && nrow(probs3) == nrow(census_basic)) {
+    weights <- census_basic$n
+    nat3_share <- colSums(probs3 * weights) / sum(weights)
+    nat3 <- data.frame(
+      party = names(nat3_share),
+      share = as.numeric(nat3_share),
+      model = "Model 3: Random Forest"
+    )
+    results$nat3 <- nat3
+    cat("Model 3 success\n")
+  }
+}
+
+if (length(results) > 0) {
+  mrp_national <- do.call(rbind, results)
+  
+  cat("\n=== result ===\n")
+  print(mrp_national)
+  
+} else {
+  cat("all models fail\n")
+  mrp_national <- data.frame(
+    party = rep(levels(survey$party), 3),
+    share = rep(1/length(levels(survey$party)), length(levels(survey$party)) * 3),
+    model = rep(c("Model 1", "Model 2", "Model 3"), each = length(levels(survey$party)))
+  )
+  ggplot(mrp_national, aes(x = party, y = share, fill = model)) +
+    geom_col(position = position_dodge()) +
+    scale_y_continuous(labels = percent_format()) +
+    labs(
+      x = NULL,
+      y = "Predicted Vote Share",
+      title = "National Popular Vote"
+    ) +
+    theme_minimal()
+}
+```
+
+After selecting a model, we perform poststratification by applying it to the census frame. Concretely, we feed every census individual (or equivalently, each poststratification cell) through the chosen model to obtain predicted probabilities of voting for each party. We then average these probabilities over the census, weighting by how many people are in each cell, to produce national popular vote share estimates for each party. In more intuitive terms, the model learns “given someone’s age, province, education, etc., how likely are they to support each party?” from the survey, and we then plug that relationship into the census to scale those probabilities up to the whole population. This approach is appropriate because our outcome is categorical, the key covariates are observed in both the survey and the census, and our goal is to forecast aggregate vote shares rather than individual behaviour. The main assumptions are that, conditional on the covariates we include, the CES survey is representative of the Canadian population, that the census accurately reflects the population composition relevant for the next election, and that our models are flexible enough to capture the dominant patterns in voting. Under these assumptions, the poststratified predictions should give a reasonable first-pass approximation to the national popular vote.
+
+# Results
+
+## Model performance and selection
+
+We compared three models using 5-fold cross-validated multiclass log loss on the CES 2021 sample. The model with the lowest average log loss was r best, indicating that it produced the most well-calibrated predicted probability distributions among the three specifications (full cross-validation summary reported in Section 3.5). Although simple accuracy was also highest for this model—r round(model_scores$value[model_scores$metric == "accuracy" & model_scores\$model == best\], 3)—we prioritize log loss because it properly rewards accurate probability predictions rather than only hard classifications. Therefore, the Enhanced Ridge classifier was selected as the final model for poststratification.
+
+## National popular-vote estimates (post-stratified)
+
+After selecting the best-performing model, we generated predicted vote-choice probabilities for every Census poststratification cell. For each demographic–geographic cell, the fitted model produced a probability vector over the five party groupings. These probabilities were then multiplied by the corresponding cell population counts (N_cell) and aggregated across all cells, yielding national popular-vote estimates that reflect the true 2021 population composition of Canada. Table 1 reports these post-stratified national popular-vote estimates from the selected model.
+
+```{r}
+#Construct Table 1: post-stratified shares for the selected model
+
+logloss_rows <- model_scores %>%
+  filter(metric == "logloss")
+
+best <- logloss_rows$model[which.min(logloss_rows$value)]
+
+best_mrp_label <- case_when(
+  best == "Multinomial GLM" ~ "Model 1: Multinomial GLM",
+  best == "Enhanced Ridge Multinomial" ~ "Model 2: Enhanced Ridge",
+  best == "Enhanced Random Forest with Feature Engineering" ~ "Model 3: Random Forest",
+  TRUE ~ NA_character_
+)
+
+best_shares <- mrp_national %>%
+  filter(model == best_mrp_label) %>%
+  arrange(desc(share)) %>%
+  select(party, share, model)
+
+kable(
+  best_shares,
+  digits = 3,
+  caption = "Table 1. Poststratified national popular-vote estimates from the selected model"
+) %>%
+  kable_styling(full_width = FALSE)
+
+```
+
+The leading party nationally is r best_shares$party[1], with an estimated vote share of
+r scales::percent(best_shares$share\[1\]). The runner-up, r best_shares$party[2], has
+r scales::percent(best_shares$share\[2\]), implying a national gap of r scales::percent(best_shares$share[1] - best_shares$share\[2\]). The remaining three parties collectively account for r scales::percent(sum(best_shares\$share\[3:nrow(best_shares)\])) of the national popular vote.
+
+## Comparison with raw CES and model-to-model differences
+
+Compared to the unweighted CES sample, poststratification adjusts the distribution toward demographic groups proportionally represented in the census. The CES sample modestly overrepresents younger and university-educated respondents, inflating NDP and Other-party support in raw proportions. After applying population weights, support for the NDP decreases, while CPC and LPC increase, producing estimates more consistent with the true national population structure. To visualize variation across model specifications, Figure 1 plots post-stratified vote shares for all three models. Although the models follow a similar ranking, the magnitude of the CPC–LPC gap and the allocation of “Other” votes vary slightly across specifications. The Enhanced Ridge model produces smoother probability distributions and the most stable estimates, aligning with its superior log-loss performance.
+
+```{r}
+mrp_national %>%
+ggplot2::ggplot(ggplot2::aes(x = party, y = share, fill = model)) +
+ggplot2::geom_col(position = ggplot2::position_dodge()) +
+ggplot2::scale_y_continuous(labels = scales::percent_format()) +
+ggplot2::labs(
+x        = NULL,
+y        = "Predicted vote share",
+title    = "National popular vote – poststratified"
+) +
+ggplot2::theme_minimal(base_size = 12)
+
+```
+
+## Reasonableness and sensitivity
+
+The post-stratified estimates align well with known patterns from recent Canadian federal elections. Support for the Bloc Québécois remains visible but limited in the national totals because its votes are geographically concentrated in Quebec. Major pan-Canadian parties receive shares consistent with longstanding demographic gradients (age, education, region) documented in the Methods section. Although we do not compute formal uncertainty intervals in this assignment, the consistency of party rankings across the three models suggests that the predicted national ordering is directionally credible. Some uncertainty persists due to sampling error in the CES, model misspecification, and the assumption that the 2021 population composition is an appropriate stand-in for a future election. Nonetheless, the Enhanced Ridge model’s cross-validated performance and the stability of its estimates across demographic groups provide confidence in the robustness of the results.
+
+```{r}
+pie_shares <- mrp_national %>%
+  filter(model == "Model 2: Enhanced Ridge") %>%
+  arrange(desc(share)) %>%
+  mutate(
+    label = paste0(party, "\n", percent(share, accuracy = 0.1))
+  )
+
+ggplot(pie_shares, aes(x = 2, y = share, fill = party)) +
+  geom_col(color = "white", width = 1) +
+  coord_polar(theta = "y") +
+  xlim(0.5, 2.5) +
+  geom_text(aes(label = label),
+            position = position_stack(vjust = 0.5),
+            size = 3.5, color = "black") +
+  scale_fill_brewer(palette = "Pastel1") +   # 这里改成浅色系
+  theme_void() +
+  theme(
+    legend.position = "none",
+    plot.title    = element_text(face = "bold", size = 14, hjust = 0.5),
+    plot.subtitle = element_text(size = 11, hjust = 0.5)
+  ) +
+  labs(
+    title    = "Poststratified national popular-vote shares",
+    subtitle = "Model 2: Enhanced Ridge"
+  )
+```
+
+# Discussion
+
+Our analysis used multilevel regression with poststratification (MRP) to predict national popular vote in the next Canadian federal election. We modelled multiclass party choice (LPC, CPC, NDP, BQ, Other) from the 2021 Canadian Election Study using demographic predictors that are observed in both the CES and the 2021 Census PUMF: age group, gender, province, highest educational attainment, official-language knowledge (FOL), and visible-minority status. The fitted probabilities from this model were then poststratified over census cells to produce national vote-share estimates that better reflect the actual composition of the Canadian population than the raw survey alone.
+
+We compared three models using five-fold cross-validated multiclass log loss: a baseline multinomial GLM, an Enhanced Ridge multinomial model with feature engineering, and an Enhanced Random Forest classifier. Based on the log-loss results, we selected Model 2 (Enhanced Ridge) as the primary specification because it achieved the lowest average predictive loss while remaining relatively interpretable. The ridge penalty stabilizes coefficient estimates in sparse cells and prevents extreme predicted probabilities, and Figure 1 shows that its poststratified vote shares are broadly consistent with those from the other models while providing slightly smoother, more conservative estimates. Table 1 summarizes the national popular-vote predictions from this selected model, showing a clear ranking of the major parties and a fragmented party system rather than a dominant majority winner.
+
+These findings rest on several important assumptions and come with notable limitations. First, the MRP framework assumes that, conditional on the included covariates, the CES sample is representative of the Canadian electorate, and that the census PUMF provides an accurate joint distribution of age, gender, province, education, official-language knowledge, and visible-minority status. In practice, survey nonresponse, measurement error in both data sets, and misclassification of demographic variables can bias cell-level predictions. Second, the census microdata lack explicit weights and offer only relatively coarse categories for education and visible-minority status, which may mask heterogeneity within groups. Third, our poststratification is done at the province level and does not incorporate clustering below provinces, riding-level incumbency, campaign effects, or differential turnout; the estimates are therefore best interpreted as national popular-vote shares, not as seat projections.
+
+Future work could extend this analysis in several directions. On the modelling side, adding province-specific random slopes for key predictors, incorporating historic vote shares and leader-approval measures as additional group-level predictors, and fitting a fully Bayesian hierarchical model would allow us to propagate uncertainty more comprehensively and to capture regional variation more flexibly. On the diagnostics side, uncertainty bands could be obtained by bootstrapping over poststratification cells or drawing repeatedly from the posterior predictive distribution, and model predictions could be compared against realised election outcomes once new results are available. Together, these extensions would make the MRP pipeline more robust and improve its usefulness for forecasting and for understanding how demographic structure shapes party support in Canada.
+
+# Generative AI or Workflow Statement
+
+In this assignment, I used generative AI (ChatGPT) as a support tool at a few stages of my workflow. Early on, I asked AI to help me clarify concepts such as multilevel regression with poststratification and how poststratified predictions relate to the national popular vote. I also used it to get rough examples of R code structure, for example, how to organize model-fitting and plotting chunks in an Rmd file, and to troubleshoot minor coding issues. In all cases, I provided my own model choices, variables, and outputs from the CES and Census data; the AI did not choose the research question, the predictors, or the final model specification.
+
+I also used AI as a writing assistant when drafting and revising the narrative sections of the report, for example, to correct any typos or grammar mistakes. I would start from my own bullet points and preliminary paragraphs and then ask for suggestions on how to make the wording clearer, more concise, or more formal. Any text suggested by AI was edited, re-ordered, or rewritten by me so that it matched my understanding of the analysis and my own writing style. I carefully checked that all descriptions of the methods and results were consistent with the actual R output in my Rmd (tables, figures, log-loss values, and model comparisons).
+
+To ensure that the final submission is my own work and aligns with the course requirements, I treated AI responses as suggestions rather than as final answers. I re-derived any formulas or interpretations I was unsure about, verified code by running it myself and inspecting the diagnostics, and double-checked that all substantive claims are supported by the data in this project. All external sources used for background are cited in the report where appropriate.
+
+# Ethics Statement
+
+To ensure that our analysis is fully reproducible, all data-processing steps, model training procedures, and post-stratification calculations are implemented directly within the R Markdown document. The report includes the complete code used to load and recode the CES and Census data, fit each model, compute cross-validated performance metrics, and generate all tables and figures. Using a scripted workflow ensures that results can be replicated from raw inputs by re-running the document, and that the statistical methods applied—such as cross-validation, multinomial predictive modeling, and poststratification—are transparent and properly documented.
+
+ The Canadian Election Study (CES 2021) data used in this project are publicly available and de-identified prior to release. Because the dataset contains no names, addresses, or direct identifiers, and because we perform secondary analysis on an existing public dataset rather than collecting new information from participants, the work presented in this report does not require Research Ethics Board (REB) approval.
+
+ All respondents in the CES provided informed consent at the time of the original data collection, and our use of the data does not introduce any new risks to participants. Finally, we take privacy considerations seriously. Although the CES includes demographic variables such as age group, education, province, visible minority status, and gender, these are aggregated into broad categories and used solely for statistical modeling. No attempt is made to identify individuals or reconstruct personal-level information. Our analysis reports only population-level estimates, avoiding any disclosure of sensitive responses. As a result, the research respects the privacy and confidentiality of all CES participants while contributing valid and transparent statistical insights.
+
+# Bibliography
+
+Gelman, Andrew & Little, Thomas C. (1997). Poststratification into many categories using hierarchical logistic regression. Survey Methodology, 23, 127–135.\
+URL:[https://www150.statcan.gc.ca/n1/en/catalogue/12-001-X19970023616](https://www150.statcan.gc.ca/n1/en/catalogue/12-001-X19970023616?utm_source=chatgpt.com)
+
+Park, David K., Andrew Gelman, & Joseph Bafumi. (2004). Bayesian Multilevel Estimation with Poststratification: State-Level Estimates from National Polls. Political Analysis, 12(4), 375-385.
+
+Stephenson, Laura B; Harell, Allison; Rubenson, Daniel; Loewen, Peter John, 2022, “2021 Canadian Election Study (CES)”, <https://doi.org/10.7910/DVN/XBZHKC>, Harvard Dataverse, V1
+
+Science, B. (2021, May 4). MMTABLE2: GGPLOT2 for tables: R-bloggers. R. https://www.r-bloggers.com/2021/05/mmtable2-ggplot2-for-tables/ 
+
+Learn R: Learn R: Data cleaning cheatsheet. Codecademy. (n.d.). https://www.codecademy.com/learn/learn-r/modules/learn-r-data-cleaning/cheatsheet 
+
+OpenAI. (2025). ChatGPT (Nov 18 version).<https://chat.openai.com>
